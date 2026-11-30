@@ -28,7 +28,9 @@ const TRACK_H = 22
 const NARROW = 360
 
 // how hard the module holds the model to its bars, the planEnforcement option:
-// strict refuses a call and sends a turn back, soft only reminds, off leaves the bars to the model
+// strict refuses a call and sends a turn back; soft refuses nothing but reminds early, again and
+// again while no bar is open, and carries a forgotten bar over to the next prompt; off leaves the
+// bars to the model
 export type Enforcement = 'strict' | 'soft' | 'off'
 let enforcement: Enforcement = 'soft'
 // the labels' language: the language option, else read at session.start
@@ -701,8 +703,53 @@ const STEP_SCHEMA = {
 
 // only calls that change something count as work for the enforcement below; reading and searching are free
 const WORK_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Bash', 'PowerShell'])
+// commands that only read; the engine marks a lone `ls` read-only, not `cd x; grep y | head`
+const READ_COMMANDS = new Set([
+  'cd', 'pushd', 'popd', 'pwd', 'ls', 'dir', 'tree', 'cat', 'head', 'tail', 'less', 'more', 'wc', 'grep', 'egrep', 'fgrep', 'rg',
+  'find', 'sed', 'awk', 'cut', 'sort', 'uniq', 'tr', 'echo', 'printf', 'which', 'type', 'file', 'stat', 'du', 'df', 'diff', 'cmp',
+  'jq', 'test', '[', 'true', 'basename', 'dirname', 'realpath', 'readlink', 'date', 'git',
+  // PowerShell, lower-cased
+  'get-childitem', 'gci', 'get-content', 'gc', 'select-string', 'sls', 'get-item', 'test-path', 'get-location', 'set-location',
+  'select-object', 'where-object', 'measure-object', 'sort-object', 'format-table', 'format-list', 'write-output', 'write-host',
+])
+const READ_GIT = new Set(['status', 'log', 'diff', 'show', 'rev-parse', 'ls-files', 'blame', 'describe', 'grep', 'shortlog'])
+// a flag that makes an otherwise reading command write
+const WRITING_FLAG: Record<string, RegExp> = {
+  sed: /(^|\s)(-[a-zA-Z]*i|--in-place)/,
+  sort: /(^|\s)(-o|--output)/,
+  find: /(^|\s)-(exec|execdir|delete|ok|fprint)/,
+}
+
+// a shell command made only of reading commands, joined by ;, &&, || or pipes, with no redirect into a file
+// and no command substitution; anything unsure counts as a change
+function isReadingShell(command: string): boolean {
+  const text = command.replace(/\d?>&\d/g, '').replace(/\d?>\s*(\/dev\/null|\$null)/g, '')
+  if (/[>`]|\$\(/.test(text)) return false
+  return text.split(/&&|\|\||[;|\n]/).every(part => {
+    const words = part.trim().replace(/^([A-Za-z_][A-Za-z0-9_]*=("[^"]*"|'[^']*'|\S*)\s*)+/, '').split(/\s+/).filter(Boolean)
+    const head = words[0]?.replace(/^["']|["']$/g, '').split(/[\\/]/).pop()?.toLowerCase()
+    if (head === undefined) return true
+    if (!READ_COMMANDS.has(head)) return false
+    const rest = words.slice(1).join(' ')
+    if (WRITING_FLAG[head]?.test(rest)) return false
+    if (head !== 'git') return true
+    // git: the first word that is not an option (-C <dir>, -c <k=v>) is the subcommand
+    const args = words.slice(1)
+    let i = 0
+    while (i < args.length && args[i]!.startsWith('-')) i += args[i] === '-C' || args[i] === '-c' ? 2 : 1
+    return READ_GIT.has(args[i] ?? '')
+  })
+}
+
 const WORK_BEFORE_PLAN = 3 // the 4th changing call without a plan is refused once
 const CALLS_BEFORE_NUDGE = 6 // working calls without a plan update before a reminder
+// soft: the 2nd changing call without a bar brings the first reminder, then every 2nd, at most 3 a turn
+const SOFT_FIRST = 2
+const SOFT_EVERY = 2
+const SOFT_MAX = 3
+// a reminder the model can act on at once: the tool may be deferred, its schema not loaded yet
+const askForBar = (changes: number) =>
+  `still-mods: ${changes} changes in this turn and no progress bar. Create one now with ${TOOL} (load it first with ToolSearch "select:${TOOL}" if it is deferred), then go on.`
 
 
 export function registerPlanProgress(on: Parameters<Register>[0], options: { enforcement?: Enforcement; language?: string; sounds?: SoundTheme; palette?: PaletteName }) {
@@ -729,13 +776,31 @@ export function registerPlanProgress(on: Parameters<Register>[0], options: { enf
   let isPlanTouched = false
   let hasRefused = false
   let isWaitingOnBackground = false
+  let reminders = 0
+  // soft: changes the last turn made without any bar, said once with the next prompt
+  let carried = 0
+  // an organization's mod (sec-default) can send an event past this tier, so the hooks it may skip
+  // have a second road: the session of the last main turn, and whether classic.Stop ran for this turn
+  let turnSession: string | null = null
+  let hasStopRun = false
+
+  // the end of a main turn, from classic.Stop or, when that was skipped, from turn.complete: a soft turn
+  // that changed several things with no bar at all is recalled with the next prompt
+  const carry = (isAnyOpen: boolean) => {
+    if (enforcement === 'soft') carried = !isPlanTouched && workCalls >= WORK_BEFORE_PLAN && !isAnyOpen ? workCalls : 0
+  }
 
   on('turn.start', async ($, e, next) => {
+    // a subagent's turn starts inside the main one: the main turn's counts go on
+    if (e.agentId) return next(e)
+    turnSession = await $.session.id()
+    hasStopRun = false
     workCalls = 0
     sinceUpdate = 0
     isPlanTouched = false
     hasRefused = false
     isWaitingOnBackground = false
+    reminders = 0
 
     return next(e)
   })
@@ -744,12 +809,20 @@ export function registerPlanProgress(on: Parameters<Register>[0], options: { enf
   // and the person answering clears any "needs input" without a model call
   on('prompt.submit', async ($, e, next) => {
     if (e.origin.kind !== 'composer') return next(e)
+    const lines: string[] = []
+    // a turn of this session ran and prompt.compose did not: the rules go with this prompt; a new session
+    // waits for its first changing call, by which time its system prompt has been rendered
+    if (turnSession !== null && turnSession === (await $.session.id())) lines.push(...(await missingRules($)))
+    if (carried > 0) {
+      lines.push(`still-mods: your last turn made ${carried} changes without a progress bar. If this request takes several steps, create one with ${TOOL} before the first change.`)
+      carried = 0
+    }
     const list = await read($, plans)
     if (list.some(p => p.state === 'needs_input')) {
       await update($, plans, all => all.map(p => (p.state === 'needs_input' ? { ...p, state: 'running' as const, note: null } : p)))
     }
     const open = list.filter(p => p.state !== 'done' && p.id !== AGENTS)
-    if (open.length === 0) return next(e)
+    if (open.length === 0) return lines.length > 0 ? next({ ...e, context: [...(e.context ?? []), ...lines] }) : next(e)
     const line = `still-mods open bars: ${open
       .map(p => {
         const w = where(p)
@@ -757,7 +830,7 @@ export function registerPlanProgress(on: Parameters<Register>[0], options: { enf
       })
       .join(', ')}`
 
-    return next({ ...e, context: [...(e.context ?? []), line] })
+    return next({ ...e, context: [...(e.context ?? []), ...lines, line] })
   })
 
   // watches the main loop's changing calls: refuses once when multi-step work starts without a bar,
@@ -776,6 +849,9 @@ export function registerPlanProgress(on: Parameters<Register>[0], options: { enf
     }
     if (!WORK_TOOLS.has(e.tool)) return next(e)
     isWaitingOnBackground = (e as unknown as Raw).run_in_background === true
+    // a shell call that only reads (cd, ls, git status, grep | head) is neither gated nor counted
+    const command = (e as unknown as Raw).command
+    if ((e.tool === 'Bash' || e.tool === 'PowerShell') && typeof command === 'string' && isReadingShell(command)) return next(e)
     const hasLivePlan = isPlanTouched || (await read($, plans)).some(isOpenPlan)
     const asksForBar = enforcement !== 'off' && !hasLivePlan && !hasRefused && workCalls >= WORK_BEFORE_PLAN
     if (asksForBar) {
@@ -783,37 +859,36 @@ export function registerPlanProgress(on: Parameters<Register>[0], options: { enf
       if (enforcement === 'strict') return { deny: `still-mods: several changes ahead. Create a bar with ${TOOL} first, then retry.` }
     }
     const ran = await next(e)
-    // a shell call that only read (ls, git status, grep) is not work
-    if (ran.deny !== undefined || ran.isReadOnly) return ran
+    // a call the engine ran read-only is not work, nor one that failed: an edit the tool or the
+    // permission check refused changed nothing
+    if (ran.deny !== undefined || ran.isReadOnly || ran.isError) return ran
     workCalls += 1
     sinceUpdate += 1
-    // soft: the call ran, and the model is told once that a bar would fit
-    if (asksForBar) return { ...ran, context: [...(ran.context ?? []), `still-mods: several changes ahead, consider a bar with ${TOOL}.`] }
-    if (enforcement !== 'off' && hasLivePlan && sinceUpdate >= CALLS_BEFORE_NUDGE) {
+    const extra = await missingRules($)
+    // soft: the call ran; while no bar is open the model is told, early and again, to create one
+    const isSoftDue = enforcement === 'soft' && !hasLivePlan && workCalls >= SOFT_FIRST && (workCalls - SOFT_FIRST) % SOFT_EVERY === 0 && reminders < SOFT_MAX
+    if (isSoftDue) {
+      reminders += 1
+      extra.push(askForBar(workCalls))
+    } else if (enforcement !== 'off' && hasLivePlan && sinceUpdate >= CALLS_BEFORE_NUDGE) {
       sinceUpdate = 0
-
-      return { ...ran, context: [...(ran.context ?? []), `still-mods: bar is stale, send {id, next:true} or {id, done, active}.`] }
+      extra.push(`still-mods: bar is stale, send {id, next:true} or {id, done, active}.`)
     }
 
-    return ran
+    return extra.length > 0 ? { ...ran, context: [...(ran.context ?? []), ...extra] } : ran
   })
 
   // an open bar at the end of a turn: a question to the user marks it waiting on its own;
   // only a turn that did work and left the bar unexplained is sent back once
   on('classic.Stop', async ($, e, next) => {
+    hasStopRun = true
     const result = await next(e)
-    if (e.stop_hook_active || result.block || isWaitingOnBackground || (e.background_tasks?.length ?? 0) > 0) return result
-    const open = (await read($, plans)).filter(isOpenPlan)
-    if (open.length === 0) return result
-    const asks = /\?\s*$/.test(e.last_assistant_message ?? '')
-    if (asks) {
-      const last = open[open.length - 1]
-      if (last) await putPlan($, { ...last, state: 'needs_input' })
-
-      return result
-    }
+    if (result.block) return result
+    const isBusy = e.stop_hook_active || isWaitingOnBackground || (e.background_tasks?.length ?? 0) > 0
+    const { isAnyOpen, unexplained: open } = await settleBars($, e.last_assistant_message, isBusy)
+    carry(isAnyOpen)
     // only strict sends the turn back; soft and off leave the open bar as it is
-    if (enforcement !== 'strict' || (workCalls === 0 && !isPlanTouched)) return result
+    if (open.length === 0 || enforcement !== 'strict' || (workCalls === 0 && !isPlanTouched)) return result
 
     return {
       ...result,
@@ -821,8 +896,14 @@ export function registerPlanProgress(on: Parameters<Register>[0], options: { enf
     }
   })
 
+  // a compaction renders the system prompt anew; until prompt.compose runs again the rules may be gone
+  on('classic.SessionStart', { source: ['compact'] }, async ($, e, next) => {
+    rulesSession = null
+    return next(e)
+  })
 
   on('prompt.compose', async ($, e, next) => {
+    rulesSession = await $.session.id()
     const result = await next(e)
 
     return { sections: [...result.sections, { id: 'still-mods:rules', text: rules(), scope: 'session' as const }] }
@@ -966,6 +1047,8 @@ export function registerPlanProgress(on: Parameters<Register>[0], options: { enf
   })
 
   on('turn.complete', async ($, e, next) => {
+    // classic.Stop was sent past this tier: the main turn is settled here, with no sending back
+    if (!e.agentId && !hasStopRun && e.reason === 'answer') carry((await settleBars($, e.answer, isWaitingOnBackground)).isAnyOpen)
     const agentId = e.agentId
     if (agentId && agentHome.has(agentId)) {
       const now = await $.clock.now()
@@ -987,6 +1070,31 @@ export function registerPlanProgress(on: Parameters<Register>[0], options: { enf
 
     return next(e)
   })
+}
+
+// the session the rules are known to have reached, through prompt.compose or a context line
+let rulesSession: string | null = null
+
+// the rules as a context line, once per session, where prompt.compose never put them in the system prompt
+// (an organization's mod can send that event past this tier)
+async function missingRules($: EngineInterface): Promise<string[]> {
+  const id = await $.session.id()
+  if (rulesSession === id) return []
+  rulesSession = id
+  return [rules()]
+}
+
+// the open bars at the end of a main turn: one whose answer ends on a question waits on the person;
+// unexplained lists those left open with nothing said, none while the turn still waits on background work
+async function settleBars($: EngineInterface, answer: string | undefined, isBusy: boolean) {
+  const open = (await read($, plans)).filter(isOpenPlan)
+  if (isBusy || open.length === 0) return { isAnyOpen: open.length > 0, unexplained: [] as Plan[] }
+  if (/\?\s*$/.test(answer ?? '')) {
+    const last = open[open.length - 1]
+    if (last) await putPlan($, { ...last, state: 'needs_input' })
+    return { isAnyOpen: true, unexplained: [] as Plan[] }
+  }
+  return { isAnyOpen: true, unexplained: open }
 }
 
 // what the plan bars need at each session.start

@@ -1,7 +1,7 @@
 {
   "name": "still-mods",
-  "version": "0.11.0",
-  "description": "Personal mods above the prompt: plan progress bars and context, 5-hour and weekly usage meters",
+  "version": "0.12.0",
+  "description": "Personal mods for Claude Code: plan progress bars, context, 5-hour and weekly usage meters, and an Agents pane",
   "author": {
     "name": "stillgbx",
     "url": "https://github.com/stillgbx"
@@ -17,7 +17,7 @@
     "planEnforcement": {
       "type": "string",
       "title": "Plan bar enforcement",
-      "description": "strict: refuse changes and send the turn back until the bar is updated; soft: reminders only; off: bars only when Claude finds them useful",
+      "description": "strict: refuse changes and send the turn back until the bar is updated; soft: reminders from the 2nd change, repeated while no bar is open, and recalled at the next prompt, nothing refused; off: bars only when Claude finds them useful",
       "options": [
         "strict",
         "soft",
@@ -35,6 +35,23 @@
         "off"
       ],
       "default": "soft"
+    },
+    "agentsPane": {
+      "type": "string",
+      "title": "Agents pane",
+      "description": "The subagents of the session and the team journal: auto opens it when an agent starts, manual with /still-mods-agents, off",
+      "options": [
+        "auto",
+        "manual",
+        "off"
+      ],
+      "default": "auto"
+    },
+    "agentsSessionsDir": {
+      "type": "string",
+      "title": "Team session folders",
+      "description": "Folder of the team's session folders, from the project root; the newest one's journal.md is shown. Empty, or a project without it: no session header and no journal",
+      "default": "_generated-ai-doc/sessions"
     },
     "turnNotify": {
       "type": "boolean",

@@ -144,11 +144,7 @@ export function registerUsageMeters(on: Parameters<Register>[0], options: { time
 
   // /clear, /resume, /branch and compaction change the context; all but compaction switch session id
   on('classic.SessionStart', { source: ['clear', 'resume', 'fork', 'compact'] }, async ($, e, next) => {
-    const key = KEY_PREFIX + (await $.session.id())
-    if (ownKey && key !== ownKey) {
-      await releaseKey($)
-      ownKey = key
-    }
+    await syncSession($)
     context = ((await $.session.usage()) as any).context
     const since = (e as unknown as { seconds_since_last_response?: number }).seconds_since_last_response
     if (typeof since === 'number') await saveCache($, cacheRate, (await $.clock.now()) - since * 1000)
@@ -158,6 +154,9 @@ export function registerUsageMeters(on: Parameters<Register>[0], options: { time
 
   // each response of the main thread: how much of its input the cache served, and the time it came
   on('turn.step', { turnId: /^/ }, async function* ($, e, next) {
+    // an organization's mod can send classic.SessionStart past this tier: the first request after a
+    // /clear, /resume or /branch still finds the new session id here
+    if (!e.agentId) await syncSession($)
     const result = yield* next(e)
     const usage = result.usage
     if (!e.agentId && usage) {
@@ -351,6 +350,18 @@ function cacheMeter(now: number): Meter {
     // the bar's own colour: green while it has time, orange near the end
     barStatus: share / 100 <= CACHE_LOW_SHARE ? 'warning' : 'success',
   }
+}
+
+// follows a change of session id (/clear, /resume, /branch): the old reading is released, the cache
+// and the context are read for the new session; nothing happens while the id stays the same
+async function syncSession($: EngineInterface) {
+  const id = await $.session.id()
+  if (!ownKey || KEY_PREFIX + id === ownKey) return
+  await releaseKey($)
+  ownKey = KEY_PREFIX + id
+  await loadCache($)
+  context = ((await $.session.usage()) as any).context
+  $.ui.invalidate('ui.render')
 }
 
 async function loadCache($: EngineInterface) {
