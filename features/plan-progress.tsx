@@ -703,6 +703,44 @@ const STEP_SCHEMA = {
 
 // only calls that change something count as work for the enforcement below; reading and searching are free
 const WORK_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Bash', 'PowerShell'])
+// commands that only read; the engine marks a lone `ls` read-only, not `cd x; grep y | head`
+const READ_COMMANDS = new Set([
+  'cd', 'pushd', 'popd', 'pwd', 'ls', 'dir', 'tree', 'cat', 'head', 'tail', 'less', 'more', 'wc', 'grep', 'egrep', 'fgrep', 'rg',
+  'find', 'sed', 'awk', 'cut', 'sort', 'uniq', 'tr', 'echo', 'printf', 'which', 'type', 'file', 'stat', 'du', 'df', 'diff', 'cmp',
+  'jq', 'test', '[', 'true', 'basename', 'dirname', 'realpath', 'readlink', 'date', 'git',
+  // PowerShell, lower-cased
+  'get-childitem', 'gci', 'get-content', 'gc', 'select-string', 'sls', 'get-item', 'test-path', 'get-location', 'set-location',
+  'select-object', 'where-object', 'measure-object', 'sort-object', 'format-table', 'format-list', 'write-output', 'write-host',
+])
+const READ_GIT = new Set(['status', 'log', 'diff', 'show', 'rev-parse', 'ls-files', 'blame', 'describe', 'grep', 'shortlog'])
+// a flag that makes an otherwise reading command write
+const WRITING_FLAG: Record<string, RegExp> = {
+  sed: /(^|\s)(-[a-zA-Z]*i|--in-place)/,
+  sort: /(^|\s)(-o|--output)/,
+  find: /(^|\s)-(exec|execdir|delete|ok|fprint)/,
+}
+
+// a shell command made only of reading commands, joined by ;, &&, || or pipes, with no redirect into a file
+// and no command substitution; anything unsure counts as a change
+function isReadingShell(command: string): boolean {
+  const text = command.replace(/\d?>&\d/g, '').replace(/\d?>\s*(\/dev\/null|\$null)/g, '')
+  if (/[>`]|\$\(/.test(text)) return false
+  return text.split(/&&|\|\||[;|\n]/).every(part => {
+    const words = part.trim().replace(/^([A-Za-z_][A-Za-z0-9_]*=("[^"]*"|'[^']*'|\S*)\s*)+/, '').split(/\s+/).filter(Boolean)
+    const head = words[0]?.replace(/^["']|["']$/g, '').split(/[\\/]/).pop()?.toLowerCase()
+    if (head === undefined) return true
+    if (!READ_COMMANDS.has(head)) return false
+    const rest = words.slice(1).join(' ')
+    if (WRITING_FLAG[head]?.test(rest)) return false
+    if (head !== 'git') return true
+    // git: the first word that is not an option (-C <dir>, -c <k=v>) is the subcommand
+    const args = words.slice(1)
+    let i = 0
+    while (i < args.length && args[i]!.startsWith('-')) i += args[i] === '-C' || args[i] === '-c' ? 2 : 1
+    return READ_GIT.has(args[i] ?? '')
+  })
+}
+
 const WORK_BEFORE_PLAN = 3 // the 4th changing call without a plan is refused once
 const CALLS_BEFORE_NUDGE = 6 // working calls without a plan update before a reminder
 // soft: the 2nd changing call without a bar brings the first reminder, then every 2nd, at most 3 a turn
@@ -811,6 +849,9 @@ export function registerPlanProgress(on: Parameters<Register>[0], options: { enf
     }
     if (!WORK_TOOLS.has(e.tool)) return next(e)
     isWaitingOnBackground = (e as unknown as Raw).run_in_background === true
+    // a shell call that only reads (cd, ls, git status, grep | head) is neither gated nor counted
+    const command = (e as unknown as Raw).command
+    if ((e.tool === 'Bash' || e.tool === 'PowerShell') && typeof command === 'string' && isReadingShell(command)) return next(e)
     const hasLivePlan = isPlanTouched || (await read($, plans)).some(isOpenPlan)
     const asksForBar = enforcement !== 'off' && !hasLivePlan && !hasRefused && workCalls >= WORK_BEFORE_PLAN
     if (asksForBar) {
@@ -818,8 +859,9 @@ export function registerPlanProgress(on: Parameters<Register>[0], options: { enf
       if (enforcement === 'strict') return { deny: `still-mods: several changes ahead. Create a bar with ${TOOL} first, then retry.` }
     }
     const ran = await next(e)
-    // a shell call that only read (ls, git status, grep) is not work
-    if (ran.deny !== undefined || ran.isReadOnly) return ran
+    // a call the engine ran read-only is not work, nor one that failed: an edit the tool or the
+    // permission check refused changed nothing
+    if (ran.deny !== undefined || ran.isReadOnly || ran.isError) return ran
     workCalls += 1
     sinceUpdate += 1
     const extra = await missingRules($)

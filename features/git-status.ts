@@ -8,7 +8,9 @@ import { type Locale, resolveLocale, systemLocale } from './i18n'
 const POLL_MS = 15_000
 // a burst of edits refreshes once, this long after the last
 const SETTLE_MS = 800
-const TREE_TOOLS = ['Bash', 'PowerShell', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit']
+// a pattern, not a list of names: MultiEdit is gone from recent builds, and a list narrows the hook's
+// input over every tool named, past what the type checker can follow
+const TREE_TOOLS = /^(Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit)$/
 
 let locale: Locale = 'en'
 let language = 'auto'
