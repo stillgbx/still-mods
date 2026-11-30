@@ -741,8 +741,22 @@ export function registerPlanProgress(on: Parameters<Register>[0], options: { enf
   let reminders = 0
   // soft: changes the last turn made without any bar, said once with the next prompt
   let carried = 0
+  // an organization's mod (sec-default) can send an event past this tier, so the hooks it may skip
+  // have a second road: the session of the last main turn, and whether classic.Stop ran for this turn
+  let turnSession: string | null = null
+  let hasStopRun = false
+
+  // the end of a main turn, from classic.Stop or, when that was skipped, from turn.complete: a soft turn
+  // that changed several things with no bar at all is recalled with the next prompt
+  const carry = (isAnyOpen: boolean) => {
+    if (enforcement === 'soft') carried = !isPlanTouched && workCalls >= WORK_BEFORE_PLAN && !isAnyOpen ? workCalls : 0
+  }
 
   on('turn.start', async ($, e, next) => {
+    // a subagent's turn starts inside the main one: the main turn's counts go on
+    if (e.agentId) return next(e)
+    turnSession = await $.session.id()
+    hasStopRun = false
     workCalls = 0
     sinceUpdate = 0
     isPlanTouched = false
@@ -758,6 +772,9 @@ export function registerPlanProgress(on: Parameters<Register>[0], options: { enf
   on('prompt.submit', async ($, e, next) => {
     if (e.origin.kind !== 'composer') return next(e)
     const lines: string[] = []
+    // a turn of this session ran and prompt.compose did not: the rules go with this prompt; a new session
+    // waits for its first changing call, by which time its system prompt has been rendered
+    if (turnSession !== null && turnSession === (await $.session.id())) lines.push(...(await missingRules($)))
     if (carried > 0) {
       lines.push(`still-mods: your last turn made ${carried} changes without a progress bar. If this request takes several steps, create one with ${TOOL} before the first change.`)
       carried = 0
@@ -805,41 +822,31 @@ export function registerPlanProgress(on: Parameters<Register>[0], options: { enf
     if (ran.deny !== undefined || ran.isReadOnly) return ran
     workCalls += 1
     sinceUpdate += 1
+    const extra = await missingRules($)
     // soft: the call ran; while no bar is open the model is told, early and again, to create one
     const isSoftDue = enforcement === 'soft' && !hasLivePlan && workCalls >= SOFT_FIRST && (workCalls - SOFT_FIRST) % SOFT_EVERY === 0 && reminders < SOFT_MAX
     if (isSoftDue) {
       reminders += 1
-      return { ...ran, context: [...(ran.context ?? []), askForBar(workCalls)] }
-    }
-    if (enforcement !== 'off' && hasLivePlan && sinceUpdate >= CALLS_BEFORE_NUDGE) {
+      extra.push(askForBar(workCalls))
+    } else if (enforcement !== 'off' && hasLivePlan && sinceUpdate >= CALLS_BEFORE_NUDGE) {
       sinceUpdate = 0
-
-      return { ...ran, context: [...(ran.context ?? []), `still-mods: bar is stale, send {id, next:true} or {id, done, active}.`] }
+      extra.push(`still-mods: bar is stale, send {id, next:true} or {id, done, active}.`)
     }
 
-    return ran
+    return extra.length > 0 ? { ...ran, context: [...(ran.context ?? []), ...extra] } : ran
   })
 
   // an open bar at the end of a turn: a question to the user marks it waiting on its own;
   // only a turn that did work and left the bar unexplained is sent back once
   on('classic.Stop', async ($, e, next) => {
+    hasStopRun = true
     const result = await next(e)
-    // soft: a turn that changed several things with no bar at all is recalled with the next prompt
-    if (enforcement === 'soft' && !result.block) {
-      carried = !isPlanTouched && workCalls >= WORK_BEFORE_PLAN && !(await read($, plans)).some(isOpenPlan) ? workCalls : 0
-    }
-    if (e.stop_hook_active || result.block || isWaitingOnBackground || (e.background_tasks?.length ?? 0) > 0) return result
-    const open = (await read($, plans)).filter(isOpenPlan)
-    if (open.length === 0) return result
-    const asks = /\?\s*$/.test(e.last_assistant_message ?? '')
-    if (asks) {
-      const last = open[open.length - 1]
-      if (last) await putPlan($, { ...last, state: 'needs_input' })
-
-      return result
-    }
+    if (result.block) return result
+    const isBusy = e.stop_hook_active || isWaitingOnBackground || (e.background_tasks?.length ?? 0) > 0
+    const { isAnyOpen, unexplained: open } = await settleBars($, e.last_assistant_message, isBusy)
+    carry(isAnyOpen)
     // only strict sends the turn back; soft and off leave the open bar as it is
-    if (enforcement !== 'strict' || (workCalls === 0 && !isPlanTouched)) return result
+    if (open.length === 0 || enforcement !== 'strict' || (workCalls === 0 && !isPlanTouched)) return result
 
     return {
       ...result,
@@ -847,8 +854,14 @@ export function registerPlanProgress(on: Parameters<Register>[0], options: { enf
     }
   })
 
+  // a compaction renders the system prompt anew; until prompt.compose runs again the rules may be gone
+  on('classic.SessionStart', { source: ['compact'] }, async ($, e, next) => {
+    rulesSession = null
+    return next(e)
+  })
 
   on('prompt.compose', async ($, e, next) => {
+    rulesSession = await $.session.id()
     const result = await next(e)
 
     return { sections: [...result.sections, { id: 'still-mods:rules', text: rules(), scope: 'session' as const }] }
@@ -992,6 +1005,8 @@ export function registerPlanProgress(on: Parameters<Register>[0], options: { enf
   })
 
   on('turn.complete', async ($, e, next) => {
+    // classic.Stop was sent past this tier: the main turn is settled here, with no sending back
+    if (!e.agentId && !hasStopRun && e.reason === 'answer') carry((await settleBars($, e.answer, isWaitingOnBackground)).isAnyOpen)
     const agentId = e.agentId
     if (agentId && agentHome.has(agentId)) {
       const now = await $.clock.now()
@@ -1013,6 +1028,31 @@ export function registerPlanProgress(on: Parameters<Register>[0], options: { enf
 
     return next(e)
   })
+}
+
+// the session the rules are known to have reached, through prompt.compose or a context line
+let rulesSession: string | null = null
+
+// the rules as a context line, once per session, where prompt.compose never put them in the system prompt
+// (an organization's mod can send that event past this tier)
+async function missingRules($: EngineInterface): Promise<string[]> {
+  const id = await $.session.id()
+  if (rulesSession === id) return []
+  rulesSession = id
+  return [rules()]
+}
+
+// the open bars at the end of a main turn: one whose answer ends on a question waits on the person;
+// unexplained lists those left open with nothing said, none while the turn still waits on background work
+async function settleBars($: EngineInterface, answer: string | undefined, isBusy: boolean) {
+  const open = (await read($, plans)).filter(isOpenPlan)
+  if (isBusy || open.length === 0) return { isAnyOpen: open.length > 0, unexplained: [] as Plan[] }
+  if (/\?\s*$/.test(answer ?? '')) {
+    const last = open[open.length - 1]
+    if (last) await putPlan($, { ...last, state: 'needs_input' })
+    return { isAnyOpen: true, unexplained: [] as Plan[] }
+  }
+  return { isAnyOpen: true, unexplained: open }
 }
 
 // what the plan bars need at each session.start
