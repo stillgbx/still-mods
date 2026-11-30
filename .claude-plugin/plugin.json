@@ -1,6 +1,6 @@
 {
   "name": "still-mods",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Personal mods for Claude Code: plan progress bars, context, 5-hour and weekly usage meters, and an Agents pane",
   "author": {
     "name": "stillgbx",
